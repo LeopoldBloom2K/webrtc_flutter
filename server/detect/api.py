@@ -74,6 +74,8 @@ def detect(file: UploadFile = File(...),
         "role": role,
         "p_spoof": round(p_spoof, 4),
         "state": state,
+        "is_ai": track.is_ai,               # True 일 때만 앱이 진동·화면 알림
+        "risk_level": track.risk_level,     # 0~10, 판정 창이 차기 전엔 null
         "window_mean": round(track.mean, 4),
         "chunks": len(track.scores),
         "scorer": DEFAULT.name,

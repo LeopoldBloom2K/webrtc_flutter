@@ -112,22 +112,23 @@ async def run() -> None:
     print("\n[2] A 의 음성이 보호되어 B 에게 중계 (/audio)")
     mic = voice(6.0, seed=1)
     hello = {"session_id": sid, "sample_rate": SR, "target_snr": 22.0}
-    async with websockets.connect(f"{WS}/audio", max_size=16 * 1024 * 1024) as ch_a, \
-            websockets.connect(f"{WS}/audio", max_size=16 * 1024 * 1024) as ch_b:
-        await ch_a.send(json.dumps({**hello, "role": "caller"}))
-        await ch_b.send(json.dumps({**hello, "role": "callee"}))
-        ready_a = json.loads(await ch_a.recv())
-        ready_b = json.loads(await ch_b.recv())
-        check(ready_a.get("type") == "audio_ready" and ready_b.get("type") == "audio_ready",
-              "오디오 채널 핸드셰이크 (양쪽)")
+    # 음성 채널이 끊기면 세션이 끝나므로 통화 종료(hang_up)까지 열어 둔다
+    ch_a = await websockets.connect(f"{WS}/audio", max_size=16 * 1024 * 1024)
+    ch_b = await websockets.connect(f"{WS}/audio", max_size=16 * 1024 * 1024)
+    await ch_a.send(json.dumps({**hello, "role": "caller"}))
+    await ch_b.send(json.dumps({**hello, "role": "callee"}))
+    ready_a = json.loads(await ch_a.recv())
+    ready_b = json.loads(await ch_b.recv())
+    check(ready_a.get("type") == "audio_ready" and ready_b.get("type") == "audio_ready",
+          "오디오 채널 핸드셰이크 (양쪽)")
 
-        heard = []
-        step = int(CHUNK_S * SR)
-        t0 = time.perf_counter()
-        for i in range(0, len(mic), step):
-            await ch_a.send(pcm(mic[i:i + step]))
-            heard.append(unpcm(await asyncio.wait_for(ch_b.recv(), 20.0)))
-        elapsed = time.perf_counter() - t0
+    heard = []
+    step = int(CHUNK_S * SR)
+    t0 = time.perf_counter()
+    for i in range(0, len(mic), step):
+        await ch_a.send(pcm(mic[i:i + step]))
+        heard.append(unpcm(await asyncio.wait_for(ch_b.recv(), 20.0)))
+    elapsed = time.perf_counter() - t0
     received = np.concatenate(heard)              # B 가 들은 것 = A 음성의 보호본
     check(len(received) == len(mic), "샘플 수 보존")
     m = snr(mic, received)
@@ -183,8 +184,8 @@ async def run() -> None:
         except Exception:
             check(True, "종료된 세션의 오디오 채널 거절")
 
-    await a.close()
-    await b.close()
+    for ws in (ch_a, ch_b, a, b):
+        await ws.close()
 
 
 async def main() -> int:

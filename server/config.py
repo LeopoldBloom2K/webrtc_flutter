@@ -11,6 +11,14 @@
   VOICEGUARD_MAX_FRAME_MB    오디오 프레임 상한   (기본 4)
   VOICEGUARD_LOG_LEVEL       INFO / WARNING / ...  (기본 INFO)
   VOICEGUARD_THREADS         무거운 연산용 스레드 수 (기본 CPU 수, 최대 8)
+
+통화 중계 경로의 실시간 탐지 (기본은 꺼짐 — 켜지 않으면 지금까지와 같다)
+  VOICEGUARD_DETECT          on = 최종 모델(server/models/detector.pth) / fake = 모델 없이 동작 확인 / 비우면 끔
+                             fusion = 실험용 (run_test_server.sh 가 사용)
+  VOICEGUARD_DETECT_MODELS   fusion 의 체크포인트 폴더 (기본: 레포의 data/models)
+  VOICEGUARD_DETECT_DEVICE   auto / mps / cpu  (기본 auto = 맥이면 mps)
+  VOICEGUARD_DETECT_THREADS  탐지용 torch CPU 스레드 수 (기본 2, VocalCrypt 와 나눠 쓰기)
+  VOICEGUARD_DUMP_DIR        설정하면 VocalCrypt 이전 원음 wav 와 청크별 판정 csv 를 저장
 """
 from __future__ import annotations
 
@@ -37,6 +45,11 @@ class Settings:
     max_frame_bytes: int = _int("VOICEGUARD_MAX_FRAME_MB", 4) * 1024 * 1024
     log_level: str = os.environ.get("VOICEGUARD_LOG_LEVEL", "INFO").upper()
     threads: int = min(_int("VOICEGUARD_THREADS", os.cpu_count() or 4), 8)
+    detect: str = os.environ.get("VOICEGUARD_DETECT", "").strip().lower()
+    detect_models: str = os.environ.get("VOICEGUARD_DETECT_MODELS", "")
+    detect_device: str = os.environ.get("VOICEGUARD_DETECT_DEVICE", "auto")
+    detect_threads: int = _int("VOICEGUARD_DETECT_THREADS", 2)
+    dump_dir: str = os.environ.get("VOICEGUARD_DUMP_DIR", "")
 
     @property
     def auth_enabled(self) -> bool:

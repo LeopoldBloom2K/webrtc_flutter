@@ -115,12 +115,17 @@ async def _in_lobby(peer: Peer, mtype: str, msg: dict) -> None:
 
 
 async def _end(session: Session, reason: str) -> None:
+    # 세션을 먼저 정리해서, 여러 곳(hang_up·연결 끊김·음성 채널 끊김)에서 동시에 불려도 한 번만 끝낸다.
+    if manager.end(session.id) is None:
+        return
     for pid in (session.caller_id, session.callee_id):
         await _send(manager.peers.get(pid),
                     {"type": "session_end",
                      "session_id": session.id, "reason": reason})
-    manager.end(session.id)
     log.info("[*] session %s 종료 (%s)", session.id, reason)
+
+
+end_session = _end
 
 
 async def _cleanup(peer: Peer) -> None:

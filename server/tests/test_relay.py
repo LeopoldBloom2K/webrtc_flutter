@@ -15,7 +15,7 @@
   3. 보호: 받은 음성의 SNR 이 목표(22dB)에 맞고 원음과 다르다
   4. 연속성: 보낸 샘플 수와 받은 샘플 수가 같다(누락·중복 없음)
   5. 지연: 프레임별 송신→수신 지연, 통화가 길어져도 누적되지 않는다
-  6. 상대가 끊겼을 때 송신측은 계속 동작하고, 재접속하면 중계가 재개된다
+  6. 통화 중 한쪽 음성 채널이 끊기면 세션이 끝나 양쪽이 대기로 돌아가고, 다시 통화할 수 있다
   7. 잘못된 role 은 거절, 통화 종료 후 채널은 거절
 """
 from __future__ import annotations
@@ -196,25 +196,29 @@ async def scenario() -> None:
         check(np.percentile(lat, 95) < 150.0, f"{name} 서버 구간 지연 p95 < 150ms")
         check(last - first < 50.0, f"{name} 지연이 누적되지 않음 (실시간 처리 가능)")
 
-    print("\n[5] 상대가 끊겼다가 다시 들어올 때")
+    print("\n[5] 통화 중 한쪽 음성 채널이 끊길 때")
     await ch_b.close()
-    await asyncio.sleep(0.2)
-    for k in range(5):                                   # 받을 사람이 없는 동안 송신
-        await ch_a.send(pcm(src_a[k * FRAME:(k + 1) * FRAME]))
-    await asyncio.sleep(0.5)
-    ch_b2, rb2 = await open_channel(sid, "callee")
-    check(rb2.get("type") == "audio_ready", "B 재접속 핸드셰이크")
-    await ch_a.send(pcm(src_a[:FRAME]))
+    ea, eb = await recv_type(a, "session_end"), await recv_type(b, "session_end")
+    check(ea is not None and eb is not None, "양쪽 session_end 수신")
+    check((ea or {}).get("reason") == "audio_closed_callee", "종료 사유 audio_closed_callee")
     try:
-        m = await asyncio.wait_for(ch_b2.recv(), 3.0)
-        check(isinstance(m, bytes) and len(m) == FRAME * 2, "재접속 후 중계 재개")
-    except asyncio.TimeoutError:
-        check(False, "재접속 후 중계 재개")
-    try:                                                 # 끊긴 동안 보낸 5프레임이 밀려오면 안 된다
-        extra = await asyncio.wait_for(ch_b2.recv(), 0.5)
-        check(False, f"끊긴 동안의 프레임은 버려짐 (추가 수신 {len(extra)}B)")
-    except asyncio.TimeoutError:
-        check(True, "끊긴 동안의 프레임은 버려짐")
+        await open_channel(sid, "callee")
+        check(False, "끝난 세션으로 재접속 거절")
+    except websockets.exceptions.ConnectionClosed:
+        check(True, "끝난 세션으로 재접속 거절")
+    await ch_a.close()
+
+    await a.send(json.dumps({"type": "call_request"}))
+    check(await recv_type(b, "call_request") is not None, "대기로 돌아와 다시 통화 요청 가능")
+    await b.send(json.dumps({"type": "call_accept"}))
+    sa = await recv_type(a, "session_start")
+    await recv_type(b, "session_start")
+    sid = sa["session_id"]
+    ch_a, _ = await open_channel(sid, "caller")
+    ch_b, rb = await open_channel(sid, "callee")
+    await ch_a.send(pcm(src_a[:FRAME]))
+    m = await asyncio.wait_for(ch_b.recv(), 3.0)
+    check(rb.get("type") == "audio_ready" and len(m) == FRAME * 2, "새 통화에서 중계 재개")
 
     print("\n[6] 거절되어야 하는 접속")
     try:
@@ -235,7 +239,7 @@ async def scenario() -> None:
     except Exception:
         check(True, "종료된 세션의 채널 거절")
 
-    for ws in (ch_a, ch_b2, a, b):
+    for ws in (ch_a, ch_b, a, b):
         await ws.close()
 
 

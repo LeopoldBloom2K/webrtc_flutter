@@ -1,0 +1,5 @@
+# 실시간 탐지(VOICEGUARD_DETECT=on)를 켤 때만 필요. 탐지 없이 중계만 하면 requirements.txt 로 충분하다.
+# 버전은 학습 환경(pilot/envs/requirements-analysis.txt)과 같다.
+-r requirements.txt
+torch==2.11.0
+transformers==4.51.3
