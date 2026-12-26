@@ -88,3 +88,28 @@ venv/
 # Emulator logcat dumps / iOS build cache
 *.logcat
 ios/build/
+
+# 학습 데이터·녹음·모델 (공개하지 않음, 팀 백업으로 관리)
+/data/
+/VoiceGuard/
+*.pth
+*.pt
+
+# 실험 산출물: 전사문·음성이 들어 있을 수 있음
+/pilot/*.csv
+/pilot/*.ipynb
+/pilot/NOTES.md
+/pilot/runs/
+/pilot/envs/logs/
+
+# 외부 저장소 사본, 임시·백업 폴더
+/MeloTTS/
+/_old_xtts_*/
+/_to_delete*/
+/android/build/
+Claude outputs/
+*.bak
+*.pre_*
+
+# 화면 점검 캡처 (flutter test --update-goldens test_ui/ui_snapshots_test.dart 로 생성)
+/test_ui/shots/

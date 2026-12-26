@@ -75,6 +75,21 @@ class Track:
         return self.state
 
     @property
+    def is_ai(self) -> bool:
+        """앱이 진동·화면 알림을 띄우는 기준. 확정 상태일 때만 True."""
+        return self.state == AI_DETECTED
+
+    @property
+    def risk_level(self) -> int | None:
+        """판정 창 평균을 0~10 으로. 창이 차기 전(analyzing)엔 None.
+
+        p_spoof 가 캘리브레이션된 확률일 때만 등급이 의미를 가진다.
+        """
+        if self.state == ANALYZING:
+            return None
+        return int(round(self.mean * 10))
+
+    @property
     def mean(self) -> float:
         if not self.scores:
             return 0.0

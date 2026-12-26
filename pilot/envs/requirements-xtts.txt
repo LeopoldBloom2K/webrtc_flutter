@@ -1,0 +1,12 @@
+# XTTS-v2 환경 (conda: xtts, Python 3.11) — 비교군 1, pilot/08a_xtts.ipynb
+# coqui-tts 0.27.5: Python 3.10~3.14, transformers>=4.57, torch 는 직접 설치해야 함
+# 한국어 [ko] 는 ko-speech-tools[g2p] → mecab-ko 를 씀. [ja]·[all] 은 설치하지 말 것 (MeCab 계열 충돌)
+# 참조 음성 로드에 torchcodec 이 FFmpeg 공유 라이브러리를 씀 → brew ffmpeg 를 못 찾으면 conda install -c conda-forge ffmpeg
+torch==2.11.0
+torchaudio==2.11.0
+torchcodec==0.16.0      # torch >=2.11 대응 (torchcodec 호환표)
+coqui-tts[ko]==0.27.5
+transformers==4.57.3    # coqui-tts 는 상한이 없어 5.x 가 깔림 → 5.x 에서 isin_mps_friendly 가 없어져 import 실패 (2026-10-11 실측)
+scipy>=1.16
+soundfile
+ipykernel

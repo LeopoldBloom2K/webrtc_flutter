@@ -15,11 +15,68 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_pcm_sound/flutter_pcm_sound.dart'
-    show FlutterPcmSound, LogLevel, PcmArrayInt16;
-import 'package:record/record.dart';
+    show FlutterPcmSound, IosAudioCategory, LogLevel, PcmArrayInt16;
+import 'package:record/record.dart' hide IosAudioCategory; // 같은 이름이 flutter_pcm_sound 에도 있음
 import 'package:web_socket_channel/web_socket_channel.dart';
-
 import 'webrtc_manager.dart' show AudioStats;
+
+
+/// 실험용: iOS 음성 처리(에코 제거·잡음 억제·AGC) 영향 분리.
+/// flutter run --dart-define=VG_ECHO_CANCEL=false 로 끈다. 기본값 true.
+const bool _kEchoCancel =
+    bool.fromEnvironment('VG_ECHO_CANCEL', defaultValue: true);
+
+/// 서버가 발화 1초 청크마다 보내는 **상대방 목소리** 판정 (server/audio.py 의 detect 메시지).
+/// 서버를 VOICEGUARD_DETECT=fusion 으로 띄웠을 때만 온다.
+class DetectStatus {
+  const DetectStatus({
+    required this.speaker,
+    required this.state,
+    required this.t,
+    required this.chunks,
+    this.riskLevel,
+    this.llr,
+    this.isAi = false,
+  });
+
+  factory DetectStatus.fromJson(Map<String, dynamic> m) => DetectStatus(
+        speaker: (m['speaker'] ?? '') as String,
+        state: (m['state'] ?? 'analyzing') as String,
+        t: (m['t'] as num?)?.toDouble() ?? 0,
+        chunks: (m['chunks'] as num?)?.toInt() ?? 0,
+        riskLevel: (m['risk_level'] as num?)?.toInt(),
+        llr: (m['llr'] as num?)?.toDouble(),
+        isAi: m['is_ai'] == true,
+      );
+
+  /// 판정 대상 (상대방 role: caller | callee)
+  final String speaker;
+
+  /// analyzing / human / ai_suspected / ai_detected
+  final String state;
+
+  /// 상대방 음성 시작부터의 시각(초)
+  final double t;
+
+  /// 지금까지 채점한 발화 청크 수 (1청크 = 1초)
+  final int chunks;
+
+  /// 0~10, 발화 5초가 쌓이기 전엔 null
+  final int? riskLevel;
+
+  /// 이 청크의 결합 점수. 0 보다 크면 가짜 쪽
+  final double? llr;
+
+  /// 확정(ai_detected)일 때만 true — 알림 기준
+  final bool isAi;
+
+  String get label => switch (state) {
+        'human' => '사람 목소리',
+        'ai_suspected' => 'AI 음성 의심',
+        'ai_detected' => 'AI 음성 확정',
+        _ => '분석 중',
+      };
+}
 
 /// 테스트에서 Mock 으로 바꿀 수 있도록 인터페이스를 분리한다.
 abstract class AbstractAudioRelay {
@@ -28,6 +85,12 @@ abstract class AbstractAudioRelay {
 
   /// 통화 중에 서버 채널이 끊겼을 때. stop() 으로 끊은 경우에는 부르지 않는다.
   void Function(String reason)? onClosed;
+
+  /// 서버가 보낸 상대방 목소리 판정. 알림(토스트·진동)은 이 콜백을 받는 쪽에서 붙인다.
+  void Function(DetectStatus status)? onDetect;
+
+  /// true 면 내 마이크 대신 무음을 보낸다(음소거). 프레임은 계속 보내 채널을 유지한다.
+  bool muted = false;
 
   /// 재생 준비 → 서버 채널 연결·핸드셰이크 → 마이크 송신 시작.
   /// 실패하면 열어둔 자원을 정리하고 예외를 던진다.
@@ -95,7 +158,12 @@ class AudioRelay extends AbstractAudioRelay {
       // 1) 재생기를 먼저 준비한다. 상대가 이미 말하고 있으면 audio_ready 직후에
       //    음성이 도착한다.
       await FlutterPcmSound.setLogLevel(LogLevel.error); // feed 마다 찍히는 로그 끔
-      await FlutterPcmSound.setup(sampleRate: sampleRate, channelCount: 1);
+      // iOS: 녹음과 재생을 동시에 하므로 playAndRecord. (안드로이드는 이 값을 쓰지 않음)
+      await FlutterPcmSound.setup(
+        sampleRate: sampleRate,
+        channelCount: 1,
+        iosAudioCategory: IosAudioCategory.playAndRecord,
+      );
       _playerReady = true;
       _checkStopped();
       await FlutterPcmSound.setFeedThreshold(sampleRate); // 1초 이하로 남으면 알림
@@ -138,7 +206,7 @@ class AudioRelay extends AbstractAudioRelay {
         encoder: AudioEncoder.pcm16bits,
         sampleRate: sampleRate,
         numChannels: 1,
-        echoCancel: true,
+        echoCancel: _kEchoCancel,
         audioInterruption: AudioInterruptionMode.none,
       ));
       _checkStopped();
@@ -148,7 +216,7 @@ class AudioRelay extends AbstractAudioRelay {
       );
 
       _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
-      debugPrint('[Relay] $role 시작  $url  ${sampleRate}Hz  ${frameMs}ms 프레임');
+      debugPrint('[Relay] $role 시작  $url  ${sampleRate}Hz  ${frameMs}ms 프레임  echoCancel=$_kEchoCancel');
     } catch (_) {
       await stop();
       rethrow;
@@ -198,11 +266,13 @@ class AudioRelay extends AbstractAudioRelay {
 
   void _onServer(dynamic data, Completer<String?> ready) {
     if (data is String) {
-      // 서버가 보내는 텍스트는 핸드셰이크 응답뿐이다.
+      // 서버 텍스트: 핸드셰이크 응답(audio_ready), 상대방 목소리 판정(detect)
       try {
         final msg = jsonDecode(data);
         if (msg is Map && msg['type'] == 'audio_ready' && !ready.isCompleted) {
           ready.complete(null);
+        } else if (msg is Map && msg['type'] == 'detect' && !_stopped) {
+          onDetect?.call(DetectStatus.fromJson(Map<String, dynamic>.from(msg)));
         }
       } catch (_) {}
       return;
@@ -237,14 +307,15 @@ class AudioRelay extends AbstractAudioRelay {
   void _onMic(Uint8List data) {
     if (_stopped || data.isEmpty) return;
     _measure(data);
+    final src = muted ? Uint8List(data.length) : data; // 음소거면 같은 길이의 무음
 
     final Uint8List buf;
     if (_carry.isEmpty) {
-      buf = data;
+      buf = src;
     } else {
-      buf = Uint8List(_carry.length + data.length)
+      buf = Uint8List(_carry.length + src.length)
         ..setRange(0, _carry.length, _carry)
-        ..setRange(_carry.length, _carry.length + data.length, data);
+        ..setRange(_carry.length, _carry.length + src.length, src);
     }
     final fb = _frameBytes;
     var off = 0;

@@ -43,6 +43,13 @@ Future<void> pumpAsync(WidgetTester tester) async {
   await tester.pump(const Duration(milliseconds: 50));
 }
 
+/// 접혀 있는 개발자 정보(서버 주소·송수신 통계·VocalCrypt 단독 시험)를 펼친다.
+Future<void> openDevPanel(WidgetTester tester) async {
+  await tester.ensureVisible(find.text('개발자 정보'));
+  await tester.tap(find.text('개발자 정보'));
+  await tester.pump();
+}
+
 /// 서버 연결된 상태(IDLE)로 위젯을 띄운다.
 Future<(MockSignalingClient, MockWebRTCManager)> pumpConnected(
     WidgetTester tester) async {
@@ -91,9 +98,10 @@ void main() {
 
   // ─────────────────────────────────────────────
   group('초기 상태 (IDLE + 서버 연결됨)', () {
-    testWidgets('앱 제목이 표시된다', (tester) async {
+    testWidgets('탐지 대기 알약과 보호 카드가 표시된다', (tester) async {
       await pumpConnected(tester);
-      expect(find.text('딥보이스 보안 통화'), findsOneWidget);
+      expect(find.text('보이스피싱 탐지 대기'), findsOneWidget);
+      expect(find.text('딥보이스 보호'), findsOneWidget);
     });
 
     testWidgets('서버 연결 후 "발신" 버튼이 표시된다', (tester) async {
@@ -203,7 +211,7 @@ void main() {
       expect(r.role, 'caller');
       expect(r.sessionId, 's1');
       expect(r.url, Uri.parse('ws://test:8080/audio'));
-      expect(find.text('Hang Up'), findsOneWidget);
+      expect(find.text('종료'), findsOneWidget);
       expect(find.textContaining('통화 중'), findsOneWidget);
     });
 
@@ -218,7 +226,7 @@ void main() {
       await pumpAsync(tester);
       expect(relays.single.role, 'callee');
       expect(relays.single.sessionId, 's2');
-      expect(find.text('Hang Up'), findsOneWidget);
+      expect(find.text('종료'), findsOneWidget);
     });
 
     testWidgets('음성 채널 시작 실패 → hang_up 전송 + IDLE + 안내', (tester) async {
@@ -231,6 +239,7 @@ void main() {
 
     testWidgets('통화 중 1초 통계 → 통계 카드 표시', (tester) async {
       await pumpInCall(tester);
+      await openDevPanel(tester);
       relays.single.simulateStats(_stats);
       await tester.pump();
       expect(find.textContaining('Sent: +10 pkts'), findsOneWidget);
@@ -249,6 +258,7 @@ void main() {
 
     testWidgets('통화 중에는 단독 보호 버튼(3초 녹음)이 막힌다', (tester) async {
       final (sc, _) = await pumpConnected(tester);
+      await openDevPanel(tester);
       TextButton protectButton() =>
           tester.widget<TextButton>(find.widgetWithText(TextButton, '시작'));
       expect(protectButton().onPressed, isNotNull);
@@ -295,15 +305,15 @@ void main() {
 
   // ─────────────────────────────────────────────
   group('통화 종료 흐름', () {
-    testWidgets('IN_CALL 상태에서 Hang Up 버튼 표시', (tester) async {
+    testWidgets('IN_CALL 상태에서 종료 버튼 표시', (tester) async {
       await pumpInCall(tester);
-      expect(find.text('Hang Up'), findsOneWidget);
+      expect(find.text('종료'), findsOneWidget);
     });
 
-    testWidgets('Hang Up 탭 → hang_up 전송 + 음성 채널 정지 + IDLE 복귀',
+    testWidgets('종료 탭 → hang_up 전송 + 음성 채널 정지 + IDLE 복귀',
         (tester) async {
       final (sc, _) = await pumpInCall(tester);
-      await tester.tap(find.text('Hang Up'));
+      await tester.tap(find.text('종료'));
       await tester.pump();
       expect(sc.sentMessages.any((m) => m['type'] == 'hang_up'), isTrue);
       expect(relays.single.stopCount, 1);

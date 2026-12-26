@@ -1,0 +1,41 @@
+# CosyVoice3 환경 (conda: cosyvoice3, Python 3.11) — 비교군 5, 검증 전용, pilot/08d_cosyvoice3.ipynb
+# 다른 환경과 같이 Python 3.11 + torch 2.11.0 / torchaudio 2.11.0 으로 맞춘다
+#   저장소(FunAudioLLM/CosyVoice) 권장은 Python 3.10 + torch 2.3.1 이지만, 나머지 고정 버전은 저장소 requirements.txt 와 같게 둔다
+#   맥 arm64 + Python 3.11 의존성 해결 시험 통과 (2026-10-15, 리눅스 VM 에서 맥 휠 기준, torch 는 2.11 로 가정)
+# 저장소 requirements 에서 뺀 것: deepspeed·tensorrt-cu12*·onnxruntime-gpu (linux 전용), gradio·fastapi·uvicorn·grpcio (웹 데모),
+#   tensorboard·gdown·wget (학습·다운로드 도구), --extra-index-url (CUDA 휠 저장소)
+# torchaudio 2.9 부터 load/save 가 torchcodec 을 씀 → torchcodec + FFmpeg 필요
+#   torchcodec 은 FFmpeg 를 conda 환경의 lib 에서만 찾는다 → brew ffmpeg 로는 안 됨, 반드시 conda install -c conda-forge ffmpeg (2026-10-15 실측, xtts 와 같은 문제)
+# 텍스트 정규화는 wetext(kaldifst 휠) → 예전 pynini 불필요
+# 소스 빌드: pyworld (Xcode Command Line Tools 필요), openai-whisper·antlr4-python3-runtime (순수 파이썬, pkg_resources 미사용 확인)
+# 저장소 코드는 pip 패키지가 아님 → ~/tts/CosyVoice 에 git clone --recursive, 노트북이 sys.path 로 추가
+torch==2.11.0
+torchaudio==2.11.0
+torchcodec==0.16.0      # torch >=2.11 대응
+transformers==4.51.3
+numpy==1.26.4
+conformer==0.3.2
+diffusers==0.29.0
+x-transformers==2.11.24
+hydra-core==1.3.2
+omegaconf==2.3.0
+HyperPyYAML==1.2.3
+lightning==2.2.4
+inflect==7.3.1
+librosa==0.10.2
+matplotlib>=3.9   # 저장소 고정값 3.7.5 는 최신 IPython(ipykernel 이 설치)에서 backend2gui 가 없어져 Matcha-TTS import 시 실패 (2026-10-15 실측)
+modelscope==1.20.0
+networkx==3.1
+onnx==1.16.0
+onnxruntime==1.18.0
+openai-whisper==20250625   # 저장소 고정값 20231117 은 setup.py 가 pkg_resources 를 써서 setuptools>=81 에서 빌드 실패 → pyproject 빌드인 최신판 (CosyVoice 는 log_mel_spectrogram 만 사용)
+protobuf==4.25
+pyarrow==18.1.0
+pydantic==2.7.0
+pyworld==0.3.4
+rich==13.7.1
+soundfile==0.12.1
+wetext==0.0.4
+scipy>=1.16
+huggingface_hub
+ipykernel

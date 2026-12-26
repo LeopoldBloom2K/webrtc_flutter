@@ -13,11 +13,11 @@ VocalCrypt 방어 효과 평가 스크립트
 
 사용법:
   # 기본 (원본 vs 노이즈 처리된 음성)
-  python evaluate_defense.py --orig daon_speak.wav --noisy v3_noise.wav
+  python evaluate_defense.py --orig original.wav --noisy v3_noise.wav
 
   # Qwen3 TTS로 클로닝한 결과까지 포함
   python evaluate_defense.py \
-      --orig    daon_speak.wav \
+      --orig    original.wav \
       --noisy   v3_noise.wav \
       --clone_orig  clone_from_orig.wav \
       --clone_noisy clone_from_noisy.wav
@@ -353,16 +353,16 @@ def main():
             "사용 예시:\n"
             "  # 기본 (음질 + 화자 유사도만)\n"
             "  python evaluate_defense.py \\\n"
-            "      --orig daon_speak.wav --noisy v3_noise.wav\n\n"
+            "      --orig original.wav --noisy v3_noise.wav\n\n"
             "  # 클로닝 결과까지 포함 (완전한 방어 효과 평가)\n"
             "  python evaluate_defense.py \\\n"
-            "      --orig          daon_speak.wav \\\n"
+            "      --orig          original.wav \\\n"
             "      --noisy         v3_noise.wav \\\n"
             "      --clone_orig    clone_from_orig.wav \\\n"
             "      --clone_noisy   clone_from_noisy.wav\n\n"
             "  # resemblyzer / speechbrain 없이 기본 지표만\n"
             "  python evaluate_defense.py \\\n"
-            "      --orig daon_speak.wav --noisy v3_noise.wav \\\n"
+            "      --orig original.wav --noisy v3_noise.wav \\\n"
             "      --no_resemblyzer --no_speechbrain\n"
         )
     )
