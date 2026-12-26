@@ -1,0 +1,10 @@
+# GPT-SoVITS 환경 (conda: gptsovits, Python 3.11) — 비교군 2, pilot/08b_gptsovits.ipynb
+# 저장소 자체의 requirements.txt 를 그대로 쓰고, 노트북용 패키지만 더한다
+# 사전학습 가중치는 pip 로 오지 않음 → 저장소의 install.sh 가 내려받음 (아래 README 참고)
+# 한국어 python_mecab_ko, 일본어 pyopenjtalk(MeCab 파이썬 패키지 아님) → 대소문자 충돌 없음
+# opencc 는 소스 빌드(--no-binary) → brew install cmake 필요할 수 있음
+torch==2.11.0
+torchaudio==2.11.0
+-r ../../../tts/GPT-SoVITS/requirements.txt     # ~/tts/GPT-SoVITS 에 clone 했다는 가정. 위치가 다르면 경로 수정
+scipy>=1.16
+ipykernel

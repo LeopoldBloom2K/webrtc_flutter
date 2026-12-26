@@ -1,0 +1,21 @@
+# 재합성 환경 (conda: resynth, Python 3.11) — 처리 방식별 재합성 학습 데이터, pilot/33_resynth.py
+# 설계: B파트-생성방식-일반화설계.md. 진짜 음성을 각 계열의 공개 보코더·코덱으로 다시 합성 (Qwen·CosyVoice 가중치는 쓰지 않음)
+#   vocos 0.1.0              iSTFT 보코더 (mel 24kHz, MIT)
+#   descript-audio-codec     DAC 16kHz RVQ 코덱 (MIT, 재샘플링 없음)
+#   snac 1.2.1               다중 해상도 RVQ 코덱 24kHz
+#   transformers 4.51.3      EnCodec 24kHz, Mimi(12.5Hz, 의미 지도 + RVQ, CC-BY 4.0)
+#   BigVGAN v2 24kHz         pip 패키지 없음 → setup_envs.sh 가 ~/tts/bigvgan_v2_24khz_100band_256x 에 코드만 clone (가중치는 hub 에서)
+# 의존성 해결 시험: VM 에서 macOS arm64 / Python 3.11 기준 통과 (torch·torchaudio 는 더미 휠, argbind·randomname·encodec 은 순수 파이썬 sdist)
+#   descript-audiotools 가 protobuf<3.20 을 요구 → 다른 환경과 분리
+torch==2.11.0
+torchaudio==2.11.0
+numpy==1.26.4
+scipy>=1.16
+transformers==4.51.3
+vocos==0.1.0
+descript-audio-codec==1.0.0
+snac==1.2.1
+librosa==0.11.0
+soundfile
+huggingface_hub
+ipykernel

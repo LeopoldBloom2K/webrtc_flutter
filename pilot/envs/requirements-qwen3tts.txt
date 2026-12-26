@@ -1,0 +1,11 @@
+# Qwen3-TTS 환경 (conda: qwen3tts, Python 3.11) — 비교군 3, 검증 전용, pilot/08c_qwen3.ipynb
+# qwen-tts 0.1.1: Python >=3.9 (공식 권장은 3.12 지만 3.11 도 요구 조건 충족)
+#   transformers==4.57.3, accelerate==1.12.0 를 정확히 고정 → 다른 생성기와 한 환경에 둘 수 없음
+# 의존성 sox 는 시스템 프로그램이 필요 → brew install sox
+# flash-attn 은 맥에서 쓸 수 없으므로 설치하지 않음 (노트북에서 attn_implementation="sdpa")
+torch==2.11.0
+torchaudio==2.11.0
+qwen-tts==0.1.1
+scipy>=1.16
+soundfile
+ipykernel

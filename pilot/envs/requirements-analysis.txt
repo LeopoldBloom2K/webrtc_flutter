@@ -1,0 +1,11 @@
+# 분석·AASIST 환경 (conda: analysis, Python 3.11)
+# 쓰는 곳: pilot/01~03, 07, 24, 29~32 스크립트, 05·06·09 노트북, server/detect/aasist_scorer.py
+# 생성기(TTS)는 넣지 않는다 — 생성기마다 transformers 버전이 달라 환경을 분리함
+torch==2.11.0
+torchaudio==2.11.0     # speechbrain 의존. 2.9+ 는 load 가 torchcodec 로 바뀌었지만 24 는 scipy 로 읽으므로 무관
+speechbrain==1.1.2     # ECAPA 화자 임베딩 (pilot/24). 1.1.2 는 torchaudio 2.9+ 의 list_audio_backends 삭제를 hasattr 로 처리함
+transformers==4.51.3   # E5 앞단: 고정 XLS-R 300M (Wav2Vec2Model). cosyvoice3·resynth 환경과 같은 버전
+numpy>=1.26,<3
+scipy>=1.16          # 1.15.x 는 macOS 27 에서 기동 실패 (server/requirements.txt 참고)
+matplotlib>=3.8
+ipykernel
