@@ -32,4 +32,7 @@ class MockAudioRelay extends AbstractAudioRelay {
 
   /// 통화 중 서버 음성 채널이 끊긴 것처럼 시뮬레이션한다.
   void simulateClosed(String reason) => onClosed?.call(reason);
+
+  /// 서버가 상대방 목소리 판정을 보낸 것처럼 시뮬레이션한다.
+  void simulateDetect(DetectStatus status) => onDetect?.call(status);
 }

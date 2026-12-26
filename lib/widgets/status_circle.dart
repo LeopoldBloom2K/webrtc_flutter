@@ -11,18 +11,11 @@ class StatusCircle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 24,
-      height: 24,
+      width: 12,
+      height: 12,
       decoration: BoxDecoration(
-        color: isOn ? const Color(0xFF34C759) : Colors.white,
+        color: isOn ? const Color(0xFF34C759) : const Color(0xFF3A3A40),
         shape: BoxShape.circle,
-        boxShadow: const [
-          BoxShadow(
-            color: Color.fromRGBO(0, 0, 0, 0.08),
-            blurRadius: 10,
-            offset: Offset(0, 3),
-          ),
-        ],
       ),
     );
   }

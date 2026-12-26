@@ -3,16 +3,29 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/painting.dart' show FontFeature;
+import 'package:flutter/services.dart' show HapticFeedback, SystemUiOverlayStyle;
 import 'package:permission_handler/permission_handler.dart';
 
 import 'audio_relay.dart';
+import 'audio_route.dart';
+import 'server_config.dart';
 import 'signaling_client.dart';
 import 'webrtc_manager.dart';
 import 'vocalcrypt_service.dart';
-import 'widgets/profile_circle.dart';
 
 // Bug #1: 수신/발신 대기 상태 포함한 완전한 상태머신
 enum CallState { idle, calling, incomingCall, connecting, inCall }
+
+// 통화 화면 색 (다크)
+const _kBg = Color(0xFF0F0F12);
+const _kCard = Color(0xFF1A1A1F);
+const _kCardBorder = Color(0xFF2A2A30);
+const _kField = Color(0xFF2C2C32);
+const _kSub = Color(0xFF8E8E93);
+const _kGreen = Color(0xFF34C759);
+const _kOrange = Color(0xFFFF9F0A);
+const _kRed = Color(0xFFFF453A);
+const _kBlue = Color(0xFF8E8CFF);
 
 class CallScreen extends StatefulWidget {
   const CallScreen({
@@ -20,9 +33,10 @@ class CallScreen extends StatefulWidget {
     this.name = '',
     AbstractSignalingClient? signalingClient,
     AbstractWebRTCManager? webRTCManager,
-    this.initialServerUrl = 'ws://10.0.2.2:8080',
+    this.initialServerUrl = kDefaultServerUrl,
     this.microphonePermissionChecker,
     this.audioRelayFactory,
+    this.onServerUrlChanged,
   }) : _signalingClient = signalingClient,
        _webRTCManager = webRTCManager;
 
@@ -39,6 +53,10 @@ class CallScreen extends StatefulWidget {
   /// null 이면 실제 [AudioRelay] 를 쓴다.
   final AbstractAudioRelay Function(Uri url, String sessionId, String role)?
       audioRelayFactory;
+
+  /// 서버 연결에 성공한 주소를 첫 화면(서버 설정)에 돌려준다.
+  /// 통화 화면에서 주소를 고쳐 연결해도 다음 통화에 같은 주소가 쓰이게 하기 위함.
+  final ValueChanged<String>? onServerUrlChanged;
 
   @override
   State<CallScreen> createState() => _CallScreenState();
@@ -58,8 +76,18 @@ class _CallScreenState extends State<CallScreen> {
   String _statusMessage = '서버에 연결 중...';
   AudioStats? _latestAudioStats;
 
+  /// 서버가 보낸 상대방 목소리 판정 (마지막 값)
+  DetectStatus? _detect;
+
   // 통화 음성 중계. session_start 에서 만들고 통화가 끝나면 정지한다.
   AbstractAudioRelay? _relay;
+
+  // 통화 중 버튼 상태. 통화가 끝나면 처음 값으로 돌아간다.
+  bool _muted = false;
+  String _route = 'speaker'; // 출력 경로. record 가 통화 시작 때 스피커(defaultToSpeaker)로 연다
+  bool _devOpen = false; // 개발자 정보 펼침
+  bool _detectOn = true; // 통화 중 AI 탐지 표시 켜기/끄기 (확정 뒤 알고도 통화를 이어갈 때). 서버 판정은 계속된다
+  int? _riskMax; // 이번 통화에서 가장 높았던 위험도 (확정 뒤 '지금 위험도'가 내려가도 근거를 보여주기 위함)
 
   String _callDuration = '00:00';
   DateTime? _callStartTime;
@@ -73,7 +101,7 @@ class _CallScreenState extends State<CallScreen> {
         widget._webRTCManager ??
         WebRTCManager(
           vocalCryptService: VocalCryptService(
-            serverUrl: 'http://10.0.2.2:8080',
+            serverUrl: httpBaseOf(widget.initialServerUrl),
             targetSnr: 22.0,
           ),
           vocalCryptEnabled: true,
@@ -98,9 +126,10 @@ class _CallScreenState extends State<CallScreen> {
   void _setupSignalingCallbacks() {
     _signalingClient.onConnected = () {
       if (!mounted) return;
+      widget.onServerUrlChanged?.call(_serverUrlController.text.trim());
       setState(() {
         _serverConnected = true;
-        _statusMessage = '서버 연결됨. 대기 중...';
+        _statusMessage = '통화 연결 대기';
       });
     };
 
@@ -314,6 +343,19 @@ class _CallScreenState extends State<CallScreen> {
       _endCall(sendHangUp: true);
       setState(() => _statusMessage = '음성 채널이 끊겼습니다');
     };
+    relay.onDetect = (status) {
+      if (!mounted || _relay != relay) return;
+      debugPrint('[Detect] ${status.speaker} t=${status.t.toStringAsFixed(0)}s '
+          '${status.state}  위험 ${status.riskLevel ?? '-'}  '
+          'LLR ${status.llr?.toStringAsFixed(2) ?? '-'}  (${status.chunks}청크)');
+      final firstAlert = status.isAi && !(_detect?.isAi ?? false);
+      setState(() {
+        _detect = status;
+        final r = status.riskLevel;
+        if (r != null && r > (_riskMax ?? -1)) _riskMax = r;
+      });
+      if (firstAlert && _detectOn) _onAiDetected(status);
+    };
     _relay = relay;
 
     try {
@@ -331,6 +373,7 @@ class _CallScreenState extends State<CallScreen> {
       _statusMessage = '통화 중';
     });
     _startCallTimer();
+    unawaited(AudioRoute.keepAwake(true)); // 통화 중 화면이 꺼져 앱이 멈추지 않게
   }
 
   void _onSessionEnd() {
@@ -366,6 +409,106 @@ class _CallScreenState extends State<CallScreen> {
 
   void _hangUp() => _endCall(sendHangUp: true);
 
+  /// 통화 중 AI 탐지 끄기/켜기. 앱의 표시·알림만 바꾸고 서버 판정과 기록은 그대로 둔다.
+  /// 다시 켜면 서버의 현재 판정(확정이면 확정)이 바로 보인다.
+  void _setDetectOn(bool on) {
+    HapticFeedback.selectionClick();
+    setState(() => _detectOn = on);
+  }
+
+  /// 상대방 목소리가 AI 로 확정됐을 때 통화당 한 번 불린다: 진동 + 안내 창.
+  void _onAiDetected(DetectStatus status) {
+    debugPrint('[Detect] AI 음성 확정 (${status.speaker}, ${status.t.toStringAsFixed(0)}초)');
+    HapticFeedback.heavyImpact();
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.gpp_bad, color: _kRed, size: 40),
+        title: const Text('AI 음성으로 확정되었습니다'),
+        content: const Text(
+          '상대방 목소리가 AI로 만든 목소리로 판단됩니다.\n\n'
+          '· 송금, 계좌번호, 인증번호 요청에 응하지 마세요\n'
+          '· 전화를 끊고, 알고 있는 번호로 직접 다시 걸어 확인하세요',
+          style: TextStyle(height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('계속 통화'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: _kRed),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _hangUp();
+            },
+            child: const Text('통화 종료'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 비전공자용 설명 (보호 카드의 i 버튼)
+  void _showDetectHelp() {
+    Widget item(Color c, String t, String d) => Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                margin: const EdgeInsets.only(top: 5),
+                width: 10,
+                height: 10,
+                decoration: BoxDecoration(color: c, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text.rich(
+                  TextSpan(children: [
+                    TextSpan(text: '$t  ', style: const TextStyle(fontWeight: FontWeight.w700)),
+                    TextSpan(text: d, style: const TextStyle(color: Color(0xFFB0B0B8))),
+                  ]),
+                  style: const TextStyle(fontSize: 14, height: 1.45, color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        );
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: _kCard,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('AI 음성 탐지는 이렇게 판단해요',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: Colors.white)),
+              const SizedBox(height: 6),
+              const Text('통화 상대의 목소리를 1초마다 듣고, 여러 초를 평균 내어 결정합니다.',
+                  style: TextStyle(fontSize: 13, color: _kSub)),
+              const SizedBox(height: 16),
+              item(_kGreen, '사람 목소리', 'AI로 만든 흔적이 보이지 않아요.'),
+              item(_kOrange, 'AI 음성 의심', '최근 5초가 AI 쪽이에요. 대화 내용에 주의하세요.'),
+              item(_kRed, 'AI 음성 확정', '최근 15초가 AI 쪽이에요. 확정은 통화가 끝날 때까지 유지돼요.'),
+              const Divider(color: _kCardBorder, height: 24),
+              item(_kSub, '위험도 (0~10)',
+                  '최근 5초가 얼마나 AI 쪽에 가까운지예요. 0~5는 사람 쪽, 6~10은 의심 수준. 확정된 뒤에는 통화 중 가장 높았던 값을 보여줘요.'),
+              item(_kSub, '이럴 땐', '확정이 뜨면 송금·인증번호 요청에 응하지 말고, 알고 있는 번호로 다시 걸어 확인하세요.'),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _onRemoteHangUp() {
     if (!mounted) return;
     _endCall(sendHangUp: false);
@@ -376,6 +519,7 @@ class _CallScreenState extends State<CallScreen> {
   void _endCall({required bool sendHangUp}) {
     _callTimer?.cancel();
     _callTimer = null;
+    unawaited(AudioRoute.keepAwake(false));
     if (sendHangUp) _signalingClient.sendHangUp();
     _stopRelay();
     if (!mounted) return;
@@ -383,13 +527,19 @@ class _CallScreenState extends State<CallScreen> {
       _callState = CallState.idle;
       _statusMessage = '통화 종료됨';
       _latestAudioStats = null;
+      _detect = null;
       _callDuration = '00:00';
+      _muted = false;
+      _route = 'speaker';
+      _riskMax = null;
+      _detectOn = true;
     });
   }
 
   @override
   void dispose() {
     _callTimer?.cancel();
+    unawaited(AudioRoute.keepAwake(false));
     _stopRelay();
     _signalingClient.disconnect();
     _webRTCManager.close(); // isClosed 중복 호출 안전 처리됨
@@ -397,150 +547,273 @@ class _CallScreenState extends State<CallScreen> {
     super.dispose();
   }
 
+  // ── 통화 중 버튼 (스피커·음소거) ─────────────────────────────────────────
+
+  /// 음소거: 마이크 대신 무음을 보낸다. 통화가 끝나면 풀린다.
+  void _toggleMute() {
+    final relay = _relay;
+    if (relay == null) return;
+    setState(() => _muted = !_muted);
+    relay.muted = _muted;
+  }
+
+  /// 스피커 버튼. iPhone 통화 앱처럼 블루투스·유선 기기가 있으면 출력 경로 목록을 띄우고,
+  /// 없으면 스피커 ↔ 수화부만 바꾼다. 바꾸지 못하면(안드로이드 등) 표시를 그대로 둔다.
+  Future<void> _onSpeakerTap() async {
+    if (_relay == null) return;
+    final routes = await AudioRoute.routes();
+    if (!mounted) return;
+    String? next;
+    if (routes != null && routes.hasExternal) {
+      next = await _pickRoute(routes);
+    } else {
+      next = _route == 'receiver' ? 'speaker' : 'receiver';
+    }
+    if (next == null || _relay == null) return;
+    if (await AudioRoute.setRoute(next) && mounted) {
+      setState(() => _route = next!);
+    }
+  }
+
+  /// 출력 경로 목록 (아래에서 올라오는 시트). 고른 경로의 id, 닫으면 null.
+  Future<String?> _pickRoute(AudioRoutes routes) {
+    return showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: _kCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 18, 20, 8),
+              child: Text(
+                '오디오',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+            for (final o in routes.options)
+              ListTile(
+                leading: Icon(_routeIcon(o.type), color: Colors.white),
+                title: Text(o.name, style: const TextStyle(color: Colors.white)),
+                trailing: o.id == routes.current
+                    ? const Icon(Icons.check, color: _kGreen)
+                    : null,
+                onTap: () => Navigator.pop(ctx, o.id),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static IconData _routeIcon(String type) => switch (type) {
+        'receiver' => Icons.phone_iphone,
+        'bluetooth' => Icons.bluetooth_audio,
+        'wired' => Icons.headset,
+        _ => Icons.volume_up,
+      };
+
   // ── UI ──────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
+    final inCall = _callState == CallState.inCall;
+    final waiting = _callState == CallState.calling ||
+        _callState == CallState.connecting;
+    // 주소 입력 중 키보드가 올라오면 아래 고정 버튼을 숨겨 화면이 넘치지 않게 한다.
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
     return Scaffold(
-      backgroundColor: const Color(0xFFF2F2F7),
+      backgroundColor: _kBg,
       appBar: AppBar(
-        backgroundColor: Colors.white,
+        backgroundColor: _kBg,
+        foregroundColor: Colors.white,
         elevation: 0,
-        shadowColor: Colors.transparent,
+        scrolledUnderElevation: 0,
         surfaceTintColor: Colors.transparent,
-        foregroundColor: const Color(0xFF111111),
-        title: const Text(
-          '딥보이스 보안 통화',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-        ),
-        centerTitle: true,
+        systemOverlayStyle: SystemUiOverlayStyle.light,
+        toolbarHeight: 44,
       ),
-      body: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 32, 20, 32),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              // ── 1. 프로필 + 이름 ─────────────────────────
-              const ProfileCircle(),
-              const SizedBox(height: 16),
-              if (widget.name.isNotEmpty)
-                Text(
-                  widget.name,
-                  style: const TextStyle(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w500,
-                    color: Color(0xFF111111),
-                  ),
-                ),
-              const SizedBox(height: 8),
-              Text(
-                _statusMessage,
-                style: const TextStyle(fontSize: 15, color: Color(0xFF8E8E93)),
-                textAlign: TextAlign.center,
-              ),
-              if (_callState == CallState.inCall) ...[
-                const SizedBox(height: 6),
-                Text(
-                  _callDuration,
-                  style: const TextStyle(
-                    fontSize: 34,
-                    fontWeight: FontWeight.w200,
-                    color: Color(0xFF111111),
-                    letterSpacing: 4,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-              if (_callState == CallState.calling ||
-                  _callState == CallState.connecting)
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Color(0xFF8E8E93),
+      body: SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+                child: Column(
+                  children: [
+                    // ── 1. 상태 + 이름 ───────────────────────────
+                    Text(
+                      _statusMessage,
+                      style: TextStyle(
+                        fontSize: 15,
+                        color: _serverConnected ? _kGreen : _kSub,
+                      ),
+                      textAlign: TextAlign.center,
                     ),
-                  ),
+                    const SizedBox(height: 10),
+                    Text(
+                      widget.name.isNotEmpty ? widget.name : '알 수 없는 번호',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 30,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    SizedBox(
+                      height: 36,
+                      child: Center(
+                        child: inCall
+                            ? Text(
+                                _callDuration,
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w300,
+                                  color: _kSub,
+                                  letterSpacing: 2,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              )
+                            : waiting
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: _kSub,
+                                    ),
+                                  )
+                                : null,
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    // ── 2. 탐지 상태 알약 ─────────────────────────
+                    _buildDetectPill(),
+                    const SizedBox(height: 14),
+                    // ── 3. 시그널링 서버 (연결 전에만. 연결 후엔 개발자 정보로) ──
+                    if (!_serverConnected) ...[
+                      _buildServerCard(),
+                      const SizedBox(height: 14),
+                    ],
+                    // ── 4. 딥보이스 보호 카드 (판정·위험도) ──────────
+                    _buildProtectCard(),
+                    const SizedBox(height: 8),
+                    // ── 5. 개발자 정보 (접힘) ─────────────────────
+                    _buildDevPanel(),
+                  ],
                 ),
-              const SizedBox(height: 32),
-              // ── 2. 시그널링 서버 카드 ──────────────────────
-              _buildServerCard(),
-              const SizedBox(height: 12),
-              // ── 3. 딥보이스 보호 카드 ──────────────────────
-              _buildVocalCryptCard(),
-              const SizedBox(height: 100),
-              // ── 4. 발신/수신/종료 버튼 ─────────────────────
+              ),
+            ),
+            if (!keyboardOpen) ...[
+              // ── 6. 스피커·키패드·음소거 ───────────────────────
+              _buildInCallButtons(),
+              const SizedBox(height: 28),
+              // ── 7. 발신/수신/종료 ─────────────────────────────
               _buildCallControls(),
-              if (_callState == CallState.inCall &&
-                  _latestAudioStats != null) ...[
-                const SizedBox(height: 16),
-                _buildAudioStatsCard(_latestAudioStats!),
-              ],
+              const SizedBox(height: 20),
             ],
-          ),
+          ],
         ),
+      ),
+    );
+  }
+
+  /// 상단 알약: 통화 전엔 대기, 통화 중엔 서버 판정(사람 / 의심 / 확정).
+  Widget _buildDetectPill() {
+    final state = _callState != CallState.inCall
+        ? 'idle'
+        : _detectOn
+            ? (_detect?.state ?? 'analyzing')
+            : 'off';
+    final (String text, Color color) = switch (state) {
+      'idle' => ('보이스피싱 탐지 대기', _kBlue),
+      'human' => ('사람 목소리', _kGreen),
+      'ai_suspected' => ('AI 음성 의심', _kOrange),
+      'ai_detected' => ('AI 음성 확정 · 보이스피싱 주의', _kRed),
+      'off' => ('AI 탐지 꺼짐', _kSub),
+      _ => ('상대방 목소리 분석 중', _kBlue),
+    };
+    final alert = state == 'ai_suspected' || state == 'ai_detected';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+      decoration: BoxDecoration(
+        color: alert ? Color.alphaBlend(color.withValues(alpha: 0.14), _kCard) : _kCard,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: alert ? color.withValues(alpha: 0.7) : _kCardBorder,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.graphic_eq, color: color, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: alert ? color : Colors.white,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildServerCard() {
     return Container(
+      width: double.infinity,
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: _kCard,
         borderRadius: BorderRadius.circular(16),
-        boxShadow: const [
-          BoxShadow(
-            color: Color.fromRGBO(0, 0, 0, 0.06),
-            blurRadius: 10,
-            offset: Offset(0, 3),
-          ),
-        ],
+        border: Border.all(color: _kCardBorder),
       ),
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
             '시그널링 서버',
             style: TextStyle(
-              color: Color(0xFF8E8E93),
-              fontSize: 12,
+              color: Colors.white,
+              fontSize: 15,
               fontWeight: FontWeight.w600,
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 4),
+          const Text(
+            '통화 연결에 사용할 서버 주소',
+            style: TextStyle(color: _kSub, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
           Row(
             children: [
               Expanded(
-                child: TextField(
-                  controller: _serverUrlController,
-                  enabled: !_serverConnected,
-                  style: const TextStyle(
-                    color: Color(0xFF111111),
-                    fontSize: 13,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: _kField,
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                  decoration: InputDecoration(
-                    hintText: 'ws://10.0.2.2:8080',
-                    hintStyle: const TextStyle(color: Color(0xFFB8B8B8)),
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: const BorderSide(color: Color(0xFFE0E0E0)),
-                    ),
-                    disabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: const BorderSide(color: Color(0xFFE0E0E0)),
-                    ),
+                  child: Text(
+                    _serverUrlController.text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
                   ),
                 ),
               ),
@@ -550,20 +823,281 @@ class _CallScreenState extends State<CallScreen> {
                     ? null
                     : () => _signalingClient.connect(_serverUrlController.text),
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF111111),
+                  backgroundColor: _kField,
                   foregroundColor: Colors.white,
-                  disabledBackgroundColor: const Color(0xFF34C759),
-                  disabledForegroundColor: Colors.white,
+                  disabledBackgroundColor: _kGreen.withValues(alpha: 0.2),
+                  disabledForegroundColor: _kGreen,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(10),
                   ),
                   elevation: 0,
                 ),
-                child: Text(_serverConnected ? '연결됨' : '연결'),
+                child: Text(_serverConnected ? '연결됨' : '다시 연결'),
               ),
             ],
           ),
+          if (!_serverConnected) ...[
+            const SizedBox(height: 8),
+            const Text(
+              '주소는 첫 화면에서 바꿀 수 있습니다.',
+              style: TextStyle(color: _kSub, fontSize: 12),
+            ),
+          ],
         ],
+      ),
+    );
+  }
+
+  /// 딥보이스 보호 카드: 통화 중 상대방 목소리 판정과 위험도(0~10).
+  Widget _buildProtectCard() {
+    final inCall = _callState == CallState.inCall;
+    final off = inCall && !_detectOn;
+    final d = inCall && !off ? _detect : null;
+    final color = off ? _kSub : switch (d?.state) {
+      'ai_detected' => _kRed,
+      'ai_suspected' => _kOrange,
+      _ => _kGreen,
+    };
+    final message = !inCall
+        ? '음성 연결 후 탐지 결과가 표시됩니다.'
+        : off
+            ? 'AI 탐지를 껐습니다. 다시 켜면 현재 판정이 바로 표시됩니다.'
+            : switch (d?.state) {
+            'human' => '사람 목소리로 판단됩니다.',
+            'ai_suspected' => 'AI로 만든 목소리가 의심됩니다. 대화 내용에 주의하세요.',
+            'ai_detected' => 'AI로 만든 목소리로 확정되었습니다. 송금이나 개인정보 요청에 응하지 마세요.',
+            _ => '상대방 목소리를 분석하고 있습니다.',
+          };
+    final confirmed = d?.state == 'ai_detected';
+    final risk = confirmed ? (_riskMax ?? d?.riskLevel) : d?.riskLevel;
+    // 위험도 = 10·sigmoid(5초 평균 − 기준): 5 이하 사람 쪽, 6 이상 의심 수준. 빨강은 확정에만.
+    final riskColor = confirmed
+        ? _kRed
+        : (risk ?? 0) > 5
+            ? _kOrange
+            : _kGreen;
+    final riskLabel = confirmed ? '통화 중 최고 위험도' : '현재 위험도 (최근 5초)';
+    final riskExtra = !confirmed && _riskMax != null && risk != null && _riskMax! > risk
+        ? '  · 최고 $_riskMax'
+        : '';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(color.withValues(alpha: 0.07), _kCard),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color.withValues(alpha: 0.6)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.shield, color: color, size: 20),
+              const SizedBox(width: 8),
+              const Text(
+                '딥보이스 보호',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+              IconButton(
+                onPressed: _showDetectHelp,
+                icon: const Icon(Icons.info_outline, size: 18, color: _kSub),
+                tooltip: '판단 방법 설명',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              ),
+              const Spacer(),
+              if (inCall) ...[
+                Text(
+                  _detectOn ? '보호 중' : '꺼짐',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                SizedBox(
+                  height: 28,
+                  child: FittedBox(
+                    child: Switch(
+                      value: _detectOn,
+                      onChanged: _setDetectOn,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                ),
+              ] else
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '대기 중',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: color,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            message,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+              height: 1.35,
+            ),
+          ),
+          if (risk != null) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Text(riskLabel, style: const TextStyle(fontSize: 12, color: _kSub)),
+                const Spacer(),
+                Text(
+                  '$risk / 10$riskExtra',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: riskColor,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: risk / 10,
+                minHeight: 6,
+                backgroundColor: _kField,
+                color: riskColor,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 시연 화면에서는 접어 두는 개발용 정보: 서버 주소, 판정 수치, 송수신 통계,
+  /// VocalCrypt 단독 시험.
+  Widget _buildDevPanel() {
+    final d = _detect;
+    final inCall = _callState == CallState.inCall;
+    return Column(
+      children: [
+        TextButton.icon(
+          onPressed: () => setState(() => _devOpen = !_devOpen),
+          icon: Icon(_devOpen ? Icons.expand_less : Icons.expand_more, size: 18),
+          label: const Text('개발자 정보', style: TextStyle(fontSize: 12)),
+          style: TextButton.styleFrom(foregroundColor: _kSub),
+        ),
+        if (_devOpen) ...[
+          if (_serverConnected) ...[
+            _buildServerCard(),
+            const SizedBox(height: 12),
+          ],
+          if (inCall && d != null) ...[
+            Text(
+              '판정 ${d.state}   위험 ${d.riskLevel ?? '-'}/10   '
+              'LLR ${d.llr?.toStringAsFixed(2) ?? '-'}   (${d.chunks}초 분석)',
+              style: const TextStyle(
+                fontSize: 11,
+                fontFamily: 'monospace',
+                color: _kSub,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (inCall && _latestAudioStats != null) ...[
+            _buildAudioStatsCard(_latestAudioStats!),
+            const SizedBox(height: 12),
+          ],
+          _buildVocalCryptCard(),
+        ],
+      ],
+    );
+  }
+
+  /// 스피커·키패드·음소거. 통화 중에만 누를 수 있다. 키패드는 모양만.
+  Widget _buildInCallButtons() {
+    final active = _callState == CallState.inCall && _relay != null;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 40),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          _circleToggle(
+            icon: _route == 'speaker' || _route == 'receiver'
+                ? Icons.volume_up
+                : Icons.bluetooth_audio,
+            label: '스피커',
+            on: active && _route != 'receiver',
+            onTap: active ? _onSpeakerTap : null,
+          ),
+          _circleToggle(
+            icon: Icons.dialpad,
+            label: '키패드',
+            on: false,
+            onTap: null,
+            dim: !active,
+          ),
+          _circleToggle(
+            icon: Icons.mic_off,
+            label: '음소거',
+            on: active && _muted,
+            onTap: active ? _toggleMute : null,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _circleToggle({
+    required IconData icon,
+    required String label,
+    required bool on,
+    required VoidCallback? onTap,
+    bool? dim,
+  }) {
+    return Opacity(
+      opacity: (dim ?? onTap == null) ? 0.5 : 1.0,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 64,
+              height: 64,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: on ? Colors.white : _kField,
+              ),
+              child: Icon(icon, size: 26, color: on ? Colors.black : Colors.white),
+            ),
+            const SizedBox(height: 8),
+            Text(label, style: const TextStyle(fontSize: 12, color: Colors.white)),
+          ],
+        ),
       ),
     );
   }
@@ -572,22 +1106,27 @@ class _CallScreenState extends State<CallScreen> {
     switch (_callState) {
       case CallState.idle:
         return _serverConnected
-            ? _callButton(
+            ? _roundAction(
                 label: '발신',
                 icon: Icons.phone,
-                color: const Color(0xFF34C759),
+                color: _kGreen,
                 onPressed: _startCall,
               )
-            : const Text(
-                '서버에 연결 후 통화할 수 있습니다',
-                style: TextStyle(color: Color(0xFF8E8E93)),
+            : const SizedBox(
+                height: 96,
+                child: Center(
+                  child: Text(
+                    '서버에 연결 후 통화할 수 있습니다',
+                    style: TextStyle(color: _kSub),
+                  ),
+                ),
               );
 
       case CallState.calling:
-        return _callButton(
+        return _roundAction(
           label: '취소',
           icon: Icons.call_end,
-          color: const Color(0xFFFF9500),
+          color: _kRed,
           onPressed: _cancelCall,
         );
 
@@ -596,89 +1135,68 @@ class _CallScreenState extends State<CallScreen> {
         return Row(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
-            _callButton(
+            _roundAction(
               label: '거절',
               icon: Icons.call_end,
-              color: const Color(0xFFFF3B30),
+              color: _kRed,
               onPressed: _rejectCall,
-              width: 140,
             ),
-            _callButton(
+            _roundAction(
               label: '받기',
               icon: Icons.phone,
-              color: const Color(0xFF34C759),
+              color: _kGreen,
               onPressed: _acceptCall,
-              width: 140,
             ),
           ],
         );
 
       case CallState.connecting:
-        return _callButton(
+      case CallState.inCall:
+        return _roundAction(
           label: '종료',
           icon: Icons.call_end,
-          color: const Color(0xFFFF3B30),
-          onPressed: _hangUp,
-        );
-
-      case CallState.inCall:
-        // Bug #1: Hang Up 버튼
-        return _callButton(
-          label: 'Hang Up',
-          icon: Icons.call_end,
-          color: const Color(0xFFFF3B30),
+          color: _kRed,
           onPressed: _hangUp,
         );
     }
   }
 
-  // ── VocalCrypt 카드 ─────────────────────────────────────────────────────
+  // ── VocalCrypt 단독 시험 카드 (개발자 정보 안) ─────────────────────────────
   Widget _buildVocalCryptCard() {
     final Color color;
-    final Color bgColor;
     final IconData icon;
 
     switch (_vcStatus) {
       case VocalCryptStatus.idle:
-        color = const Color(0xFF8E8E93);
-        bgColor = Colors.white;
+        color = _kSub;
         icon = Icons.shield_outlined;
       case VocalCryptStatus.recording:
-        color = const Color(0xFFFF9500);
-        bgColor = const Color(0xFFFFF8EE);
+        color = _kOrange;
         icon = Icons.mic;
       case VocalCryptStatus.processing:
-        color = const Color(0xFF007AFF);
-        bgColor = const Color(0xFFEFF6FF);
+        color = const Color(0xFF0A84FF);
         icon = Icons.sync;
       case VocalCryptStatus.done:
-        color = const Color(0xFF34C759);
-        bgColor = const Color(0xFFF0FFF4);
+        color = _kGreen;
         icon = Icons.verified_user;
       case VocalCryptStatus.error:
-        color = const Color(0xFFFF3B30);
-        bgColor = const Color(0xFFFFF0EF);
+        color = _kRed;
         icon = Icons.error_outline;
     }
 
     final bool isRunning =
         _vcStatus == VocalCryptStatus.recording ||
         _vcStatus == VocalCryptStatus.processing;
+    // 통화 중에는 음성 중계가 마이크를 쓰고 있으므로 막는다.
+    final bool canRun = _serverConnected && _relay == null;
 
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       decoration: BoxDecoration(
-        color: bgColor,
+        color: _kCard,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: color.withValues(alpha: 0.35)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color.fromRGBO(0, 0, 0, 0.05),
-            blurRadius: 8,
-            offset: Offset(0, 2),
-          ),
-        ],
       ),
       child: Row(
         children: [
@@ -691,11 +1209,11 @@ class _CallScreenState extends State<CallScreen> {
                 Row(
                   children: [
                     const Text(
-                      '딥보이스 보호',
+                      'VocalCrypt 단독 시험',
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xFF111111),
+                        color: Colors.white,
                       ),
                     ),
                     const SizedBox(width: 6),
@@ -705,7 +1223,7 @@ class _CallScreenState extends State<CallScreen> {
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: color.withValues(alpha: 0.12),
+                        color: color.withValues(alpha: 0.15),
                         borderRadius: BorderRadius.circular(4),
                       ),
                       child: Text(
@@ -728,10 +1246,7 @@ class _CallScreenState extends State<CallScreen> {
                       : _vcStatus == VocalCryptStatus.done
                       ? '음성 보호 완료'
                       : '',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: Color(0xFF8E8E93),
-                  ),
+                  style: const TextStyle(fontSize: 11, color: _kSub),
                 ),
               ],
             ),
@@ -745,10 +1260,7 @@ class _CallScreenState extends State<CallScreen> {
             )
           else
             TextButton(
-              // 통화 중에는 음성 중계가 마이크를 쓰고 있으므로 막는다.
-              onPressed: _serverConnected && _relay == null
-                  ? _runVocalCrypt
-                  : null,
+              onPressed: canRun ? _runVocalCrypt : null,
               style: TextButton.styleFrom(
                 foregroundColor: color,
                 padding: const EdgeInsets.symmetric(
@@ -763,9 +1275,7 @@ class _CallScreenState extends State<CallScreen> {
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
-                  color: _serverConnected && _relay == null
-                      ? color
-                      : const Color(0xFFB8B8B8),
+                  color: canRun ? color : _kSub,
                 ),
               ),
             ),
@@ -778,16 +1288,16 @@ class _CallScreenState extends State<CallScreen> {
     final txOk = stats.sentDelta > 0;
     final rxOk = stats.speakerActive;
     final borderColor = stats.isStalled
-        ? const Color(0xFFFF3B30)
+        ? _kRed
         : (txOk || rxOk)
-        ? const Color(0xFF34C759)
-        : const Color(0xFFFF9500);
+        ? _kGreen
+        : _kOrange;
 
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
-        color: const Color(0xFF1C1C1E),
+        color: _kCard,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: borderColor, width: 1.5),
       ),
@@ -799,7 +1309,7 @@ class _CallScreenState extends State<CallScreen> {
             style: TextStyle(
               fontSize: 11,
               fontFamily: 'monospace',
-              color: txOk ? const Color(0xFF34C759) : const Color(0xFFFF9500),
+              color: txOk ? _kGreen : _kOrange,
             ),
           ),
           const SizedBox(height: 4),
@@ -808,7 +1318,7 @@ class _CallScreenState extends State<CallScreen> {
             style: TextStyle(
               fontSize: 11,
               fontFamily: 'monospace',
-              color: rxOk ? const Color(0xFF34C759) : const Color(0xFFFF3B30),
+              color: rxOk ? _kGreen : _kRed,
             ),
           ),
           if (stats.isStalled) ...[
@@ -818,7 +1328,7 @@ class _CallScreenState extends State<CallScreen> {
               style: TextStyle(
                 fontSize: 11,
                 fontFamily: 'monospace',
-                color: Color(0xFFFF3B30),
+                color: _kRed,
               ),
             ),
           ],
@@ -827,27 +1337,31 @@ class _CallScreenState extends State<CallScreen> {
     );
   }
 
-  Widget _callButton({
+  /// 원형 통화 버튼 + 아래 이름. 이름을 눌러도 동작한다.
+  Widget _roundAction({
     required String label,
     required IconData icon,
     required Color color,
     required VoidCallback onPressed,
-    double width = 200,
   }) {
-    return SizedBox(
-      width: width,
-      height: 56,
-      child: ElevatedButton.icon(
-        onPressed: onPressed,
-        icon: Icon(icon),
-        label: Text(label, style: const TextStyle(fontSize: 16)),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: color,
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(28),
-          ),
-          elevation: 0,
+    return Semantics(
+      button: true,
+      label: label,
+      child: GestureDetector(
+        onTap: onPressed,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(shape: BoxShape.circle, color: color),
+              child: Icon(icon, size: 32, color: Colors.white),
+            ),
+            const SizedBox(height: 8),
+            Text(label, style: const TextStyle(fontSize: 13, color: _kSub)),
+          ],
         ),
       ),
     );

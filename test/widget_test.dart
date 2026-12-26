@@ -24,6 +24,6 @@ void main() {
     ));
     await tester.pump();
 
-    expect(find.text('딥보이스 보안 통화'), findsOneWidget);
+    expect(find.text('보이스피싱 탐지 대기'), findsOneWidget);
   });
 }
